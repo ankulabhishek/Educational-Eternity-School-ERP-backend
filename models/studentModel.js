@@ -97,6 +97,10 @@ const studentSchema = new Schema({
         type: Boolean,
         default: false,
     },
+    /** Previous pending that is not already on a generated monthly bill. */
+    OpeningBalance: {
+        type: String,
+    },
     /** When true, transport fee is billed for this student. */
     UsesTransport: {
         type: Boolean,

@@ -47,6 +47,10 @@ const  userSchema= new Schema({
     type: String,
     required: true
   },
+  SchoolGroupCode: {
+    type: String,
+    default: '',
+  },
   Verified: {         // this field is used for storing employee Id or Student Id
     type: Boolean,
     required: true,

@@ -163,6 +163,16 @@ const feePaymentSchema = new Schema(
       type: String,
       default: '0',
     },
+    /** Advance credit used to reduce this generated monthly bill. */
+    AdvanceCreditApplied: {
+      type: String,
+      default: '0',
+    },
+    /** Cash on this receipt that was more than the monthly ledger, kept as advance credit. */
+    AdvanceSurplusCreated: {
+      type: String,
+      default: '0',
+    },
     /** Monthly arrears before an advance payment (advance does not reduce arrears) */
     PreviousPendingAtPayment: {
       type: String,
