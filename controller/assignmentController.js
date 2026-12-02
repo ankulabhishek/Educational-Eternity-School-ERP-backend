@@ -6,6 +6,7 @@ const { SchoolAssignment, AssignmentSubmission } = require('../models/assignment
 const classModel = require('../models/classModel');
 const studentModel = require('../models/studentModel');
 const { resolveOwnStudentRegistration } = require('../utils/studentPortalAccess');
+const { isTeacherMarksUser, requireTeacherBatchAccess, loadTeacherBatchScope, teacherCanAccessMarks } = require('../utils/teacherBatchScope');
 
 const UPLOAD_DIR = path.join(__dirname, '..', 'uploads', 'assignments');
 const STAFF = new Set(['admin', 'superadmin', 'mentor', 'teacher', 'examination staff']);
@@ -128,7 +129,18 @@ const index = async (req, res) => {
     const query = { InstutionCode: req.user.InstutionCode };
     if (req.query.classCode) query.ClassCode = req.query.classCode;
     if (req.query.status === 'Open' || req.query.status === 'Closed') query.Status = req.query.status;
-    const rows = await SchoolAssignment.find(query).sort({ DueAt: -1 }).lean();
+    let rows = await SchoolAssignment.find(query).sort({ DueAt: -1 }).lean();
+    if (isTeacherMarksUser(req.user)) {
+      const scope = await loadTeacherBatchScope(req.user)
+      rows = rows.filter((item) =>
+        teacherCanAccessMarks(scope, {
+          classCode: item.ClassCode,
+          sectionCode: item.SectionCode,
+          subject: item.Subject,
+          allowAnyAssignedSection: !item.SectionCode,
+        })
+      )
+    }
     const data = await withCounts(req.user.InstutionCode, rows);
     return res.status(200).json({ success: true, data });
   } catch (error) {
@@ -154,6 +166,16 @@ const create = async (req, res) => {
     if (!classInfo || !String(req.body.Title || '').trim() || !String(req.body.Instructions || '').trim() || !String(req.body.Subject || '').trim() || !submitBy.length || Number.isNaN(dueAt.getTime())) {
       removeStored(uploads);
       return res.status(400).json({ success: false, message: 'Add the class, subject, title, instructions, due time, and how students should submit' });
+    }
+    const denied = await requireTeacherBatchAccess(req.user, {
+      classCode: String(req.body.ClassCode).trim(),
+      sectionCode: String(req.body.SectionCode || '').trim(),
+      subject: String(req.body.Subject).trim(),
+      allowAnyAssignedSection: !String(req.body.SectionCode || '').trim(),
+    })
+    if (denied) {
+      removeStored(uploads)
+      return res.status(403).json({ success: false, message: denied })
     }
     const marks = Number(req.body.TotalMarks);
     const assignment = await SchoolAssignment.create({
@@ -395,6 +417,14 @@ const grade = async (req, res) => {
     const submission = await AssignmentSubmission.findOne({ _id: req.params.id, InstutionCode: req.user.InstutionCode });
     if (!submission) return res.status(404).json({ success: false, message: 'Submission not found' });
     const assignment = await SchoolAssignment.findOne({ _id: submission.AssignmentId, InstutionCode: req.user.InstutionCode }).lean();
+    if (!assignment) return res.status(404).json({ success: false, message: 'Assignment not found' });
+    const denied = await requireTeacherBatchAccess(req.user, {
+      classCode: assignment.ClassCode,
+      sectionCode: assignment.SectionCode,
+      subject: assignment.Subject,
+      allowAnyAssignedSection: !assignment.SectionCode,
+    })
+    if (denied) return res.status(403).json({ success: false, message: denied })
     const marks = Number(req.body.Marks);
     if (!Number.isFinite(marks) || marks < 0 || (assignment && marks > assignment.TotalMarks)) {
       return res.status(400).json({ success: false, message: `Marks must be between 0 and ${assignment?.TotalMarks || 0}` });

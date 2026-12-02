@@ -5,6 +5,9 @@ const classModel = require('../models/classModel')
 const studentModel = require('../models/studentModel')
 const { resolveAcademicYearScope } = require('../utils/academicYearScope')
 const { resolveOwnStudentRegistration } = require('../utils/studentPortalAccess')
+const { notifyExamSchedule } = require('../utils/whatsappNotices')
+const { whatsappFeatureEnabled } = require('../utils/schoolFeatures')
+const { wantsWhatsApp } = require('../utils/whatsapp')
 
 const todayKey = () =>
     new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
@@ -324,6 +327,14 @@ const store = async (req, res, next) => {
                 }
                 throw createError
             }
+            if (wantsWhatsApp(req.body) && await whatsappFeatureEnabled(req.user, 'whatsappExamNotice')) {
+                notifyExamSchedule({
+                    instutionCode: req.user.InstutionCode,
+                    className: classRecord.ClassName,
+                    examName: req.body.ExamName,
+                    papers: created,
+                }).catch(() => {})
+            }
             return res.status(201).json({
                 success: true,
                 message: 'Exam dates saved',
@@ -388,6 +399,15 @@ const store = async (req, res, next) => {
         )
 
         await examSchedule.save()
+
+        if (wantsWhatsApp(req.body) && await whatsappFeatureEnabled(req.user, 'whatsappExamNotice')) {
+            notifyExamSchedule({
+                instutionCode: req.user.InstutionCode,
+                className: examSchedule.ClassName || classRecord.ClassName,
+                examName: examSchedule.ExamName,
+                papers: [examSchedule],
+            }).catch(() => {})
+        }
 
         res.status(201).json({
             success: true,
@@ -537,6 +557,15 @@ const update = async (req, res, next) => {
             { $set: updateData },
             { new: true, runValidators: true }
         )
+
+        if (wantsWhatsApp(req.body) && await whatsappFeatureEnabled(req.user, 'whatsappExamNotice')) {
+            notifyExamSchedule({
+                instutionCode: req.user.InstutionCode,
+                className: updatedExam.ClassName,
+                examName: updatedExam.ExamName,
+                papers: [updatedExam],
+            }).catch(() => {})
+        }
 
         res.status(200).json({
             success: true,

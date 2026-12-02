@@ -7,9 +7,10 @@ const {
   findFeeStructureFromList,
   structureForStudent,
   stampStudentsWithRouteFees,
-  computeStudentTotalPayable,
+  studentOutstandingFigures,
   currentMonthKey,
 } = require('../utils/feeHeads');
+const { refreshStudentOutstanding } = require('../utils/refreshStudentOutstanding');
 const { getPermissionSet } = require('./permissionAssinment');
 const nodemailer = require('nodemailer');
 const bcrypt = require('bcryptjs');
@@ -215,25 +216,26 @@ const applyLiveOutstanding = async (students, instutionId) => {
   const writes = [];
   tenantStudents.forEach((s) => {
     if (s.OutstandingAmountManual) return
-    const storedOutstanding = s.OutstandingAmount;
     const structure = structureForStudent(
       findFeeStructureFromList(structures, s.Class, s.Section || ''),
       s
     );
-    const { outstanding } = computeStudentTotalPayable(
+    const figures = studentOutstandingFigures(
+      s,
       structure,
       byReg.get(String(s.Registration_Number || '').trim()) || [],
-      {
-        month,
-        storedOutstanding,
-      }
+      { month, advanceCredit: s.AdvanceFeeCredit }
     );
-    const next = String(outstanding);
-    if (s._id && String(storedOutstanding ?? '') !== next) {
+    const next = String(figures.outstanding);
+    const nextOpening = String(figures.opening);
+    if (
+      s._id &&
+      (String(s.OutstandingAmount ?? '') !== next || String(s.OpeningBalance ?? '') !== nextOpening)
+    ) {
       writes.push({
         updateOne: {
           filter: { _id: s._id },
-          update: { $set: { OutstandingAmount: next } },
+          update: { $set: { OutstandingAmount: next, OpeningBalance: nextOpening } },
         },
       });
       const reg = String(s.Registration_Number || '').trim();
@@ -244,10 +246,12 @@ const applyLiveOutstanding = async (students, instutionId) => {
       }
     }
     s.OutstandingAmount = next;
+    s.OpeningBalance = nextOpening;
   });
 
   if (writes.length) {
     await studentModel.bulkWrite(writes, { ordered: false });
+    cache.deleteByPrefix(`student-list:v3:${tenantId}`);
   }
 
   return students;
@@ -1177,6 +1181,12 @@ const update = async (req, res, next) => {
     delete updateData.studentId;
     delete updateData._id;
     delete updateData.InstutionCode; // Prevent changing institution
+    const existing = updateData.UsesTransport !== undefined
+      ? await studentModel.findOne({ _id: studentId, InstutionCode: req.user.InstutionCode })
+      : null
+    const transportChanged = Boolean(existing) && Boolean(existing.UsesTransport) !== Boolean(updateData.UsesTransport)
+    if (transportChanged) await refreshStudentOutstanding(req.user.InstutionCode, existing, { stampRoute: false })
+
     const role = String(req.user?.UserType || '').trim().toLowerCase().replace(/\s+/g, '')
     if (role === 'superadmin' && updateData.OutstandingAmount !== undefined) {
       updateData.OutstandingAmount = String(updateData.OutstandingAmount || '0')
@@ -1207,8 +1217,10 @@ const update = async (req, res, next) => {
     // Clear cache
     cache.delete(`student:${studentId}`);
     cache.delete(`student-reg:${student.Registration_Number}`);
-    // Clear all cache since wildcard deletion is not supported
-    cache.clear();
+    cache.deleteByPrefix(`student-list:v3:${req.user.InstutionCode}`);
+    if (transportChanged) {
+      await refreshStudentOutstanding(req.user.InstutionCode, student)
+    }
 
     return successResponse(res, student, 'Student updated successfully');
 

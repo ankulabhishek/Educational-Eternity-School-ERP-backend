@@ -37,6 +37,7 @@ const listAuditLogs = async (req, res) => {
         { Feature: { $regex: q, $options: 'i' } },
         { Operation: { $regex: q, $options: 'i' } },
         { Path: { $regex: q, $options: 'i' } },
+        { 'Meta.summary': { $regex: q, $options: 'i' } },
       ]
     }
 

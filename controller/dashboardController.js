@@ -13,7 +13,11 @@ const { findFeeStructureFromList, structureForStudent, stampStudentsWithRouteFee
 const { requireTenantInstitution } = require('../utils/institutionContext')
 
 const getDashboardData = async (req, res, next) => {
-    if (req.user.UserType != 'SuperAdmin' && req.user.UserType != 'Admin') {
+    const role = String(req.user?.UserType || '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, '')
+    if (!['superadmin', 'admin', 'management'].includes(role)) {
        return res.status(401).json({
             code: 401,
             success: false,
@@ -379,6 +383,7 @@ const getDashboardData = async (req, res, next) => {
                     {
                         month: outstandingMonth,
                         storedOutstanding: student.OutstandingAmount,
+                        advanceCredit: student.AdvanceFeeCredit,
                     }
                 ).outstanding
 

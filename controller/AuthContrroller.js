@@ -187,7 +187,7 @@ const login = async (req, res, next) => {
     const username = String(req.body.username || req.body.email || '')
         .trim()
         .replace(/\u200B/g, '');
-    const password = req.body.password;
+    const password = String(req.body.password ?? req.body.Password ?? '').replace(/\u200B/g, '').trim();
     const userType = req.body.userType || req.body.UserType;
     const normalizeUserType = (value) =>
         String(value || '')
@@ -211,8 +211,10 @@ const login = async (req, res, next) => {
         // SuperAdmin users are stored with InstutionCode like SYSTEM, not a school tenant.
         // Do not scope by institution for super-admin login (body/header would be EES-001 from web/mobile).
         const isSuperAdminLogin = requestedUserType === 'superadmin';
+        const isManagementLogin = requestedUserType === 'management';
+        const isPlatformLogin = isSuperAdminLogin || isManagementLogin;
         let rawInstitution = '';
-        if (!isSuperAdminLogin) {
+        if (!isPlatformLogin) {
             rawInstitution =
                 req.body.InstutionCode ||
                 req.body.InstitutionCode ||
@@ -220,25 +222,42 @@ const login = async (req, res, next) => {
         }
         const institutionCode = String(rawInstitution || '').trim();
         const credentialMatch = buildCredentialMatch(username);
-        if (!credentialMatch) {
+        // School logins must send an institution code. Super Admin accounts are not school tenants.
+        if (!credentialMatch || (!isPlatformLogin && !institutionCode)) {
             return res.status(401).json({
                 message: 'Invalid credentials',
                 success: false,
                 code: 401,
             });
         }
-        const userQuery = institutionCode
-            ? { $and: [credentialMatch, { InstutionCode: institutionCode }] }
-            : credentialMatch;
-        let user = await User.findOne(userQuery);
-
-        // Tenant-scoped lookup can miss Super Admin (SYSTEM) and other non-matching codes when
-        // the client sends default school code (EES-001) from env/header. Retry once without filter.
-        if (!user && institutionCode) {
-            user = await User.findOne(credentialMatch);
-        }
+        const userQuery = isPlatformLogin
+            ? {
+                $and: [
+                    credentialMatch,
+                    isSuperAdminLogin
+                        ? { UserType: new RegExp('^super\\s*admin$', 'i') }
+                        : { UserType: new RegExp('^management$', 'i') },
+                ],
+            }
+            : {
+                $and: [
+                    credentialMatch,
+                    { InstutionCode: new RegExp(`^${escapeRegex(institutionCode)}$`, 'i') },
+                ],
+            };
+        const user = await User.findOne(userQuery);
 
         if (!user) {
+            return res.status(401).json({
+                message: 'Invalid credentials',
+                success: false,
+                code: 401,
+            });
+        }
+        if (
+            !isPlatformLogin &&
+            String(user.InstutionCode || '').trim().toLowerCase() !== institutionCode.toLowerCase()
+        ) {
             return res.status(401).json({
                 message: 'Invalid credentials',
                 success: false,
@@ -330,6 +349,7 @@ const login = async (req, res, next) => {
             MemberId: user.MemberId,
             MemberCode: user.MemberId,
             Avatar: user.Avatar || '',
+            SchoolGroupCode: user.SchoolGroupCode || '',
             userId: user._id,
         }
 
@@ -359,6 +379,7 @@ const login = async (req, res, next) => {
             Phone: user.Phone,
             Avatar: user.Avatar || '',
             avatar: user.Avatar || '',
+            SchoolGroupCode: user.SchoolGroupCode || '',
             token: token,
             refreshtoken: refreshTokenJwt,
         };

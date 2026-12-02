@@ -10,6 +10,9 @@ const { SystemSettings } = require('../models/academicYearModel')
 const { resolveAcademicYearScope } = require('../utils/academicYearScope')
 const { resolveOwnStudentRegistration } = require('../utils/studentPortalAccess')
 const { getPermissionSet } = require('./permissionAssinment')
+const { notifyFeePayment } = require('../utils/whatsappNotices')
+const { whatsappFeatureEnabled } = require('../utils/schoolFeatures')
+const { wantsWhatsApp } = require('../utils/whatsapp')
 const AWS = require('aws-sdk')
 
 const ACCESS_KEY = process.env.ACCESS_KEY
@@ -78,6 +81,8 @@ const {
 } = require('../jobs/monthlyFeeJob')
 const {
   toAmount,
+  roundMoney,
+  monthlyLedgerSurplus,
   findFeeStructure,
   findFeeStructureFromList,
   structureForStudent,
@@ -111,8 +116,10 @@ const {
   formatMonthLabel,
   isMonthAdvanceCovered,
   isSystemMonthlyGeneration,
+  billedPastMonthAmount,
 } = require('../utils/feeHeads')
 const { serializeOtherFeeBreakdown } = require('../utils/otherFeeSubtypes')
+const { refreshStudentOutstanding } = require('../utils/refreshStudentOutstanding')
 const { requireTenantInstitution } = require('../utils/institutionContext')
 
 const feePaymentWriteAllowed = (permissionsResult) => {
@@ -258,11 +265,12 @@ const buildDemandSlipForStudent = ({
   month,
   academicYear,
 }) => {
-  const billStructure = structureForStudent(structure, student)
+  const billStructure = structure?.ConcessionMeta ? structure : structureForStudent(structure, student)
   const payable = computeStudentTotalPayable(billStructure, payments, {
     month,
     academicYear,
     storedOutstanding: student.OutstandingAmount,
+    advanceCredit: student.AdvanceFeeCredit,
   })
   const dueContext = billStructure
     ? computeDueContext({
@@ -270,6 +278,7 @@ const buildDemandSlipForStudent = ({
         payments,
         month,
         academicYear,
+        advanceCredit: student.AdvanceFeeCredit,
       })
     : { heads: [], monthlyDue: 0 }
 
@@ -311,6 +320,8 @@ const buildDemandSlipForStudent = ({
     academicYear: academicYear || '',
     previousPending: payable.arrears,
     currentMonthDue: payable.currentMonthDue,
+    currentMonthGross: Number(billStructure?.ConcessionMeta?.grossMonthly || payable.currentMonthDue) || 0,
+    concessionAmount: Number(billStructure?.ConcessionMeta?.concessionAmount || 0) || 0,
     totalPayable: payable.outstanding,
     lineItems,
     currentHeads,
@@ -406,6 +417,7 @@ const store = async (req, res, next) => {
       payments: priorPayments,
       month: monthKey,
       academicYear: academicYearName,
+      advanceCredit: student.AdvanceFeeCredit,
     })
 
     const paidHeadLabels = alreadyPaidHeadLabels(dueContext.heads, selectedKeys)
@@ -422,6 +434,7 @@ const store = async (req, res, next) => {
       fallback: toAmount(student.OutstandingAmount),
       currentMonthDue: dueContext.monthlyDue,
       month: monthKey,
+      advanceCredit: student.AdvanceFeeCredit,
     })
 
     const { amounts, total: baseTotal, monthlyTotal, yearlyTotal, otherFeeBreakdown } =
@@ -482,24 +495,65 @@ const store = async (req, res, next) => {
       CollectedByUserType: String(req.user?.UserType || ''),
     })
 
+    const payableBefore = computeStudentTotalPayable(baseStructure, priorPayments, {
+      month: monthKey,
+      academicYear: academicYearName,
+      storedOutstanding: student.OutstandingAmount,
+      advanceCredit: student.AdvanceFeeCredit,
+    })
     const payableAfter = computeStudentTotalPayable(baseStructure, [...priorPayments, feePatment], {
       month: monthKey,
       academicYear: academicYearName,
       storedOutstanding: student.OutstandingAmount,
+      advanceCredit: student.AdvanceFeeCredit,
       settlePayment: feePatment,
     })
+    const monthAlreadyBilled = priorPayments.some((row) => isSystemMonthlyGeneration(row, monthKey))
+    if (monthAlreadyBilled) {
+      const surplus = monthlyLedgerSurplus(
+        payableBefore.outstanding,
+        payableAfter.outstanding,
+        feePatment,
+        baseStructure
+      )
+      if (surplus > 0.009) {
+        feePatment.AdvanceSurplusCreated = String(surplus)
+        student.AdvanceFeeCredit = String(roundMoney(toAmount(student.AdvanceFeeCredit) + surplus))
+      }
+    }
     feePatment.PendingAmount = String(payableAfter.outstanding)
     await feePatment.save()
 
     student.OutstandingAmount = String(payableAfter.outstanding)
     await student.save()
+    const figures = await refreshStudentOutstanding(instutionId, student, {
+      settlePayment: feePatment,
+      month: monthKey,
+    })
+    if (figures && String(figures.outstanding) !== feePatment.PendingAmount) {
+      feePatment.PendingAmount = String(figures.outstanding)
+      await feePatment.save()
+    }
     clearStudentFeeCache(student)
+
+    const whatsapp = wantsWhatsApp(req.body) && await whatsappFeatureEnabled(req.user, 'whatsappFeeReceipt')
+      ? await notifyFeePayment({
+        instutionCode: instutionId,
+        registrationNumber: StudentId,
+        studentName: feePatment.StudentName,
+        amount: paid,
+        pending: payableAfter.outstanding,
+        paymentMode: feePatment.PaymentMode,
+        paidOn: new Date(),
+      })
+      : null
 
     res.status(201).json({
       code: 201,
       success: true,
       message: 'Fee recorded successfully!',
       data: feePatment,
+      whatsapp,
     })
   } catch (error) {
     res.status(500).json({
@@ -668,7 +722,7 @@ const getAnalyticsSummary = async (req, res, next) => {
 
     const allStudents = await studentModel
       .find({ InstutionCode: instutionId })
-      .select('OutstandingAmount Class Section Registration_Number Status UsesTransport TransportMonthlyFee')
+      .select('OutstandingAmount AdvanceFeeCredit Class Section Registration_Number Status UsesTransport TransportMonthlyFee')
       .lean()
 
     // Current calendar month: monthly fee expected minus collected (monthly heads only)
@@ -864,7 +918,7 @@ const getClassPendingList = async (req, res, next) => {
 
     const students = await studentModel
       .find(studentFilter)
-      .select('First_Name Last_Name Registration_Number Class Section OutstandingAmount OutstandingAmountManual UsesTransport TransportMonthlyFee')
+      .select('First_Name Last_Name Registration_Number Class Section OutstandingAmount OutstandingAmountManual AdvanceFeeCredit UsesTransport TransportMonthlyFee')
 
     if (!students.length) {
       return res.status(200).json({
@@ -934,6 +988,7 @@ const getClassPendingList = async (req, res, next) => {
         month: monthKey,
         academicYear: academicYearName,
         storedOutstanding: s.OutstandingAmount,
+        advanceCredit: s.AdvanceFeeCredit,
       }).outstanding
       const next = String(pending)
       if (s._id && !s.OutstandingAmountManual && String(s.OutstandingAmount ?? '') !== next) {
@@ -1049,7 +1104,7 @@ const getStudentFeeDue = async (req, res) => {
 
     const student = await studentModel
       .findOne({ InstutionCode: instutionId, Registration_Number: StudentId })
-      .select('OutstandingAmount Registration_Number UsesTransport TransportMonthlyFee')
+      .select('OutstandingAmount AdvanceFeeCredit Registration_Number UsesTransport TransportMonthlyFee')
     await stampStudentsWithRouteFees(instutionId, student)
     const billStructure = structureForStudent(structure, student)
 
@@ -1058,12 +1113,14 @@ const getStudentFeeDue = async (req, res) => {
       payments,
       month: Month,
       academicYear: academicYearName,
+      advanceCredit: student?.AdvanceFeeCredit,
     })
 
     const payable = computeStudentTotalPayable(billStructure, payments, {
       month: Month,
       academicYear: academicYearName,
       storedOutstanding: student?.OutstandingAmount,
+      advanceCredit: student?.AdvanceFeeCredit,
     })
     await rememberStudentOutstanding(student, payable.outstanding)
     const previousBalance = Math.max(0, payable.outstanding - payable.currentMonthDue)
@@ -1084,6 +1141,7 @@ const getStudentFeeDue = async (req, res) => {
         previousMonthlyPending: previousBalance,
         outstandingAmount: payable.outstanding,
         currentMonthDue: payable.currentMonthDue,
+        concessionAmount: Number(billStructure?.ConcessionMeta?.concessionAmount || 0) || 0,
         month: Month,
         academicYear: academicYearName,
       },
@@ -1173,6 +1231,7 @@ const getStudentSummary = async (req, res, next) => {
       ? computeStudentTotalPayable(structure, payments, {
           month: monthKey,
           storedOutstanding: student.OutstandingAmount,
+          advanceCredit: student.AdvanceFeeCredit,
         })
       : { outstanding: toAmount(student.OutstandingAmount), currentMonthDue: 0 }
     const pending = outstandingBreakdown.outstanding
@@ -1182,6 +1241,7 @@ const getStudentSummary = async (req, res, next) => {
           structure,
           payments,
           month: monthKey,
+          advanceCredit: student.AdvanceFeeCredit,
         }).monthlyDue
       : 0
 
@@ -1539,12 +1599,14 @@ const studentSubmitPayment = async (req, res) => {
       payments: priorPayments,
       month: monthKey,
       academicYear: academicYearName,
+      advanceCredit: student.AdvanceFeeCredit,
     })
     const previousBalance = getPreviousMonthlyPending(priorPayments, {
       structure: baseStructure,
       fallback: toAmount(student.OutstandingAmount),
       currentMonthDue: dueContext.monthlyDue,
       month: monthKey,
+      advanceCredit: student.AdvanceFeeCredit,
     })
 
     const feePatment = new feePaymentModel({
@@ -1590,6 +1652,7 @@ const studentSubmitPayment = async (req, res) => {
       month: monthKey,
       academicYear: academicYearName,
       storedOutstanding: student.OutstandingAmount,
+      advanceCredit: student.AdvanceFeeCredit,
     })
     await rememberStudentOutstanding(student, payableNow.outstanding)
 
@@ -1786,28 +1849,65 @@ const verifyStudentPayment = async (req, res) => {
     )
     const settledPayment =
       paymentsAfterApprove.find((p) => String(p._id) === String(payment._id)) || payment
+    const payableBefore = computeStudentTotalPayable(baseStructure, priorPayments, {
+      month: monthKey,
+      academicYear: academicYearName,
+      storedOutstanding: student.OutstandingAmount,
+      advanceCredit: student.AdvanceFeeCredit,
+    })
     const payableAfter = computeStudentTotalPayable(baseStructure, paymentsAfterApprove, {
       month: monthKey,
       academicYear: academicYearName,
       storedOutstanding: student.OutstandingAmount,
+      advanceCredit: student.AdvanceFeeCredit,
       settlePayment: settledPayment,
     })
+    const monthAlreadyBilled = priorPayments.some((row) => isSystemMonthlyGeneration(row, monthKey))
+    if (monthAlreadyBilled) {
+      const surplus = monthlyLedgerSurplus(
+        payableBefore.outstanding,
+        payableAfter.outstanding,
+        settledPayment,
+        baseStructure
+      )
+      if (surplus > 0.009) {
+        payment.AdvanceSurplusCreated = String(surplus)
+        student.AdvanceFeeCredit = String(roundMoney(toAmount(student.AdvanceFeeCredit) + surplus))
+      }
+    }
     student.OutstandingAmount = String(payableAfter.outstanding)
     await student.save()
+    const figures = await refreshStudentOutstanding(instutionId, student, {
+      settlePayment: settledPayment,
+      month: monthKey,
+    })
     clearStudentFeeCache(student)
 
-    payment.PendingAmount = String(payableAfter.outstanding)
+    payment.PendingAmount = String(figures?.outstanding ?? payableAfter.outstanding)
     payment.VerifiedAt = new Date()
     payment.VerifiedByName = verifierName
     payment.VerifiedByMemberId = String(req.user.MemberId || '')
     payment.RejectionReason = ''
     await payment.save()
 
+    const whatsapp = wantsWhatsApp(req.body) && await whatsappFeatureEnabled(req.user, 'whatsappFeeReceipt')
+      ? await notifyFeePayment({
+        instutionCode: instutionId,
+        registrationNumber: payment.StudentId,
+        studentName: payment.StudentName,
+        amount: paid,
+        pending: payableAfter.outstanding,
+        paymentMode: payment.PaymentMode,
+        paidOn: new Date(),
+      })
+      : null
+
     return res.status(200).json({
       success: true,
       code: 200,
       message: 'Payment approved and student outstanding updated',
       data: payment,
+      whatsapp,
     })
   } catch (error) {
     return res.status(500).json({
@@ -2109,6 +2209,7 @@ const collectAdvanceFee = async (req, res) => {
       fallback: toAmount(student.OutstandingAmount),
       currentMonthDue: 0,
       month: monthKey,
+      advanceCredit: student.AdvanceFeeCredit,
     })
     // Advance prepays future months only — monthly arrears stay unchanged.
     const remainingArrearsAfterAdvance = previousBalance
@@ -2155,6 +2256,18 @@ const collectAdvanceFee = async (req, res) => {
 
     await feePatment.save()
 
+    const whatsapp = wantsWhatsApp(req.body) && await whatsappFeatureEnabled(req.user, 'whatsappFeeReceipt')
+      ? await notifyFeePayment({
+        instutionCode: instutionId,
+        registrationNumber: StudentId,
+        studentName: feePatment.StudentName,
+        amount: paid,
+        pending: remainingArrearsAfterAdvance,
+        paymentMode: feePatment.PaymentMode,
+        paidOn: new Date(),
+      })
+      : null
+
     const payableAfterAdvance = computeStudentTotalPayable(
       structure,
       [...priorPayments, feePatment],
@@ -2168,6 +2281,10 @@ const collectAdvanceFee = async (req, res) => {
     student.OutstandingAmount = String(payableAfterAdvance.outstanding)
     student.AdvanceFeeCredit = String(quote.newCreditBalance || 0)
     await student.save()
+    await refreshStudentOutstanding(instutionId, student, {
+      settlePayment: feePatment,
+      month: monthKey,
+    })
     clearStudentFeeCache(student)
 
     return res.status(201).json({
@@ -2178,6 +2295,7 @@ const collectAdvanceFee = async (req, res) => {
         payment: feePatment,
         quote,
       },
+      whatsapp,
     })
   } catch (error) {
     return res.status(500).json({
@@ -2434,16 +2552,17 @@ const getClassFeeExportData = async (req, res) => {
         s
       )
       const monthlyStructure = structure ? sumHeadsByFrequency(structure, 'monthly') : 0
-
-      const feeGeneratedForMonth = studentPayments.some((p) =>
-        isSystemMonthlyGeneration(p, monthParam)
-      )
+      const systemRow = studentPayments.find((p) => isSystemMonthlyGeneration(p, monthParam))
+      const feeGeneratedForMonth = Boolean(systemRow)
       const advanceCovered = isMonthAdvanceCovered(
         studentPayments.filter(paymentCountsAsPaid),
         monthParam
       )
-      const generated =
-        monthlyStructure > 0 && (feeGeneratedForMonth || advanceCovered) ? monthlyStructure : 0
+      const generated = systemRow
+        ? billedPastMonthAmount(systemRow, monthlyStructure)
+        : advanceCovered
+          ? monthlyStructure
+          : 0
       totalGenerated += generated
 
       let paidForMonth = 0
@@ -2470,6 +2589,7 @@ const getClassFeeExportData = async (req, res) => {
             month: monthParam,
             academicYear: academicYearName,
             storedOutstanding: s.OutstandingAmount,
+            advanceCredit: s.AdvanceFeeCredit,
           }).outstanding
         : toAmount(s.OutstandingAmount)
       const advanceCredit = toAmount(s.AdvanceFeeCredit)
@@ -2654,10 +2774,7 @@ const getFeeDemandSlips = async (req, res) => {
         missing.push(reg)
         return
       }
-      const structure = structureForStudent(
-        findFeeStructureFromList(structures, student.Class, student.Section || ''),
-        student
-      )
+      const structure = findFeeStructureFromList(structures, student.Class, student.Section || '')
       const slip = buildDemandSlipForStudent({
         student,
         structure,
@@ -2729,13 +2846,34 @@ const removePayment = async (req, res) => {
         Registration_Number: studentId,
       })
       if (student) {
-        const latestAdvance = await feePaymentModel
-          .findOne({ InstutionId: req.user.InstutionCode, StudentId: studentId, IsAdvancePayment: true })
-          .sort({ createdAt: -1 })
+        const remaining = await feePaymentModel
+          .find({ InstutionId: req.user.InstutionCode, StudentId: studentId })
           .lean()
-        const stillThere = await feePaymentModel.exists({ InstutionId: req.user.InstutionCode, StudentId: studentId })
-        student.AdvanceFeeCredit = latestAdvance ? String(latestAdvance.AdvanceCreditRemaining || 0) : '0'
-        if (!stillThere) student.OutstandingAmount = '0'
+        const addedCredit = remaining
+          .filter((row) => row.IsAdvancePayment)
+          .reduce((sum, row) => sum + toAmount(row.AdvanceCreditRemaining), 0)
+        const surplusCredit = remaining.reduce((sum, row) => sum + toAmount(row.AdvanceSurplusCreated), 0)
+        const usedCredit = remaining.reduce((sum, row) => sum + toAmount(row.AdvanceCreditApplied), 0)
+        student.AdvanceFeeCredit = String(roundMoney(Math.max(0, addedCredit + surplusCredit - usedCredit)))
+        if (!student.OutstandingAmountManual) {
+          await stampStudentsWithRouteFees(req.user.InstutionCode, student)
+          const structure = structureForStudent(
+            await findFeeStructure(
+              feeStructureModel,
+              req.user.InstutionCode,
+              student.Class,
+              student.Section || ''
+            ),
+            student
+          )
+          const monthKey = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
+          const payable = computeStudentTotalPayable(structure, remaining, {
+            month: monthKey,
+            storedOutstanding: student.OutstandingAmount,
+            advanceCredit: student.AdvanceFeeCredit,
+          })
+          student.OutstandingAmount = String(payable.outstanding)
+        }
         await student.save()
         clearStudentFeeCache(student)
       }

@@ -4,6 +4,27 @@ const classModel = require('../models/classModel')
 const { getPermissionSet } = require('./permissionAssinment')
 const mongoErrorMessages = require('./mongoErrors.json')
 const { resolveAcademicYearScope } = require('../utils/academicYearScope')
+const {
+  isTeacherMarksUser,
+  loadTeacherBatchScope,
+  teacherCanAccessMarks,
+  studentsBelongToBatch,
+  deniedMessage,
+} = require('../utils/teacherBatchScope')
+
+const teacherScopeFilter = (scope) => {
+  const parts = (scope?.classes || []).map((row) => {
+    const part = { ClassCode: row.ClassCode }
+    if (!row.allSections) {
+      part.SectionCode = { $in: (row.sections || []).map((section) => section.SectionCode) }
+    }
+    if (!row.allSubjects) {
+      part.Subject = { $in: row.subjects || [] }
+    }
+    return part
+  })
+  return parts
+}
 
 // Get all subject marks entries (with filters)
 const index = async (req, res, next) => {
@@ -21,9 +42,32 @@ const index = async (req, res, next) => {
     const limit = parseInt(req.query.PageSize) || 10
     const skip = (page - 1) * limit
     const instutionCode = req.user.InstutionCode
+    const teacherScope = isTeacherMarksUser(req.user) ? await loadTeacherBatchScope(req.user) : null
+    if (teacherScope && !teacherScope.classes.length) {
+      return res.status(200).json({
+        success: true,
+        message: 'Subject marks fetched successfully!',
+        code: 200,
+        totalRecords: 0,
+        data: [],
+      })
+    }
 
     let searchCondition = {
       InstutionCode: instutionCode,
+    }
+    if (teacherScope) {
+      const parts = teacherScopeFilter(teacherScope)
+      if (!parts.length) {
+        return res.status(200).json({
+          success: true,
+          message: 'Subject marks fetched successfully!',
+          code: 200,
+          totalRecords: 0,
+          data: [],
+        })
+      }
+      searchCondition.$or = parts
     }
 
     // Apply filters
@@ -101,6 +145,12 @@ const show = async (req, res, next) => {
         code: 400,
         message: 'ClassCode, ExamType, and Subject are required',
       })
+    }
+    if (isTeacherMarksUser(req.user)) {
+      const teacherScope = await loadTeacherBatchScope(req.user)
+      if (!teacherScope.classes.length || !teacherCanAccessMarks(teacherScope, { classCode: ClassCode, sectionCode: SectionCode, subject: Subject })) {
+        return res.status(403).json({ success: false, code: 403, message: deniedMessage })
+      }
     }
 
     const searchCondition = {
@@ -192,6 +242,16 @@ const store = async (req, res, next) => {
       })
     }
 
+    const teacherScope = isTeacherMarksUser(req.user) ? await loadTeacherBatchScope(req.user) : null
+    if (isTeacherMarksUser(req.user)) {
+      if (!teacherScope?.classes?.length) {
+        return res.status(403).json({ success: false, code: 403, message: deniedMessage })
+      }
+      if (!teacherCanAccessMarks(teacherScope, { classCode: ClassCode, sectionCode: SectionCode, subject: Subject })) {
+        return res.status(403).json({ success: false, code: 403, message: deniedMessage })
+      }
+    }
+
     // Get class name
     const classInfo = await classModel.findOne({
       ClassCode,
@@ -236,6 +296,19 @@ const store = async (req, res, next) => {
       }
     }
 
+    if (teacherScope) {
+      const check = await studentsBelongToBatch(req.user, {
+        classCode: ClassCode,
+        className: classInfo.ClassName,
+        sectionCode: SectionCode,
+        sectionName,
+        studentIds: Marks.map((mark) => mark.Student_Id),
+      })
+      if (!check.ok) {
+        return res.status(403).json({ success: false, code: 403, message: deniedMessage })
+      }
+    }
+
     // Upsert: find existing or create new
     const searchCondition = {
       InstutionCode: instutionCode,
@@ -246,6 +319,12 @@ const store = async (req, res, next) => {
     }
 
     const existingMarks = await examSubjectMarksModel.findOne(searchCondition)
+    let savedMarks = Marks
+    if (teacherScope && existingMarks && Array.isArray(existingMarks.Marks)) {
+      const incomingIds = new Set(Marks.map((mark) => String(mark.Student_Id || '').trim()))
+      const kept = existingMarks.Marks.filter((mark) => !incomingIds.has(String(mark.Student_Id || '').trim()))
+      savedMarks = [...kept, ...Marks]
+    }
 
     const marksData = {
       InstutionCode: instutionCode,
@@ -257,7 +336,7 @@ const store = async (req, res, next) => {
       Subject,
       ExamDate: ExamDate ? new Date(ExamDate) : undefined,
       MaxMarks,
-      Marks,
+      Marks: savedMarks,
       CreatedBy: req.user.MemberId || req.user._id?.toString() || '',
       CreatedByName: req.user.Name || req.user.UserName || '',
     }
@@ -317,6 +396,30 @@ const destroy = async (req, res, next) => {
       })
     }
 
+    const existing = await examSubjectMarksModel.findOne({
+      _id: id,
+      InstutionCode: instutionCode,
+    }).lean()
+    if (!existing) {
+      return res.status(404).json({
+        success: false,
+        code: 404,
+        message: 'Subject marks not found',
+      })
+    }
+    if (isTeacherMarksUser(req.user)) {
+      const teacherScope = await loadTeacherBatchScope(req.user)
+      if (
+        !teacherCanAccessMarks(teacherScope, {
+          classCode: existing.ClassCode,
+          sectionCode: existing.SectionCode,
+          subject: existing.Subject,
+        })
+      ) {
+        return res.status(403).json({ success: false, code: 403, message: deniedMessage })
+      }
+    }
+
     const deleted = await examSubjectMarksModel.findOneAndDelete({
       _id: id,
       InstutionCode: instutionCode,
@@ -348,10 +451,45 @@ const destroy = async (req, res, next) => {
   }
 }
 
+const myBatch = async (req, res) => {
+  try {
+    const permissionsResult = await getPermissionSet(req)
+    if (!permissionsResult.studentMarksheet || !permissionsResult.studentMarksheet.split('-').includes('RA')) {
+      return res.status(403).json({
+        code: 403,
+        success: false,
+        message: 'You do not have the necessary permissions to access this resource. Please contact your administrator',
+      })
+    }
+    if (!isTeacherMarksUser(req.user)) {
+      return res.status(200).json({
+        success: true,
+        message: 'Marks entry is not limited to a teacher batch for this account',
+        code: 200,
+        data: { classes: [], limited: false },
+      })
+    }
+    const scope = await loadTeacherBatchScope(req.user)
+    return res.status(200).json({
+      success: true,
+      message: scope.classes.length ? 'Assigned class and section loaded' : 'No class or section is assigned to this teacher',
+      code: 200,
+      data: { classes: scope.classes, limited: true },
+    })
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to load assigned class',
+      code: 500,
+    })
+  }
+}
+
 module.exports = {
   index,
   show,
   store,
   destroy,
+  myBatch,
 }
 

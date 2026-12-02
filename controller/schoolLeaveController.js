@@ -2,6 +2,9 @@ const SchoolLeave = require('../models/schoolLeaveModel')
 const TeacherAttendance = require('../models/teacherAttendanceModel')
 const studentModel = require('../models/studentModel')
 const attendenceRecordModel = require('../models/attendenceRecordModel')
+const { notifyLeaveDecision } = require('../utils/whatsappNotices')
+const { whatsappFeatureEnabled } = require('../utils/schoolFeatures')
+const { wantsWhatsApp } = require('../utils/whatsapp')
 
 const roleOf = (userType) => String(userType || '').trim().toLowerCase().replace(/\s+/g, '')
 const isAdmin = (user) => ['admin', 'superadmin'].includes(roleOf(user?.UserType))
@@ -177,7 +180,10 @@ const decide = async (req, res) => {
       if (leave.PersonType === 'Teacher') await stampTeacherLeave(leave)
       else await stampStudentLeave(leave)
     }
-    return res.status(200).json({ success: true, message: approve ? 'Leave approved' : 'Leave rejected', data: leave })
+    const whatsapp = wantsWhatsApp(req.body) && leave.PersonType === 'Teacher' && await whatsappFeatureEnabled(req.user, 'whatsappLeave')
+      ? await notifyLeaveDecision(leave)
+      : null
+    return res.status(200).json({ success: true, message: approve ? 'Leave approved' : 'Leave rejected', data: leave, whatsapp })
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Could not update this leave' })
   }

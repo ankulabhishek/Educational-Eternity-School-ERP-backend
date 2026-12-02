@@ -3,6 +3,7 @@ const studentModel = require('../models/studentModel');
 const { logger } = require('../utils/logger');
 const { successResponse, errorResponse, paginatedResponse } = require('../utils/response');
 const { cache } = require('../utils/cache');
+const { refreshStudentOutstanding } = require('../utils/refreshStudentOutstanding');
 
 const parseStops = (stops) => {
   if (Array.isArray(stops)) {
@@ -48,10 +49,12 @@ const syncStudentTransportBilling = async (instutionCode, registrationNumber, { 
     Registration_Number: reg,
   });
   if (!student) return null;
+  await refreshStudentOutstanding(instutionCode, student, { stampRoute: false });
   student.UsesTransport = Boolean(active);
   student.TransportMonthlyFee = active ? String(Math.max(0, Number(fee) || 0)) : '0';
   await student.save();
   clearStudentCache(student);
+  await refreshStudentOutstanding(instutionCode, student);
   return student;
 };
 

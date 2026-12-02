@@ -138,12 +138,14 @@ const store = async (req, res) => {
       ...req.body,
       Class: schoolClass?.ClassName || req.body.Class,
     })
+    const { refreshClassOutstanding } = require('../utils/refreshStudentOutstanding')
     const feeStructure = await feeStructureModel.create({
       InstutionId: instutionCode,
       ClassCode: schoolClass?.ClassCode || req.body.ClassCode || '',
       ClassId: schoolClass?._id,
       ...payload,
     })
+    await refreshClassOutstanding(instutionCode, payload.Class, payload.Section)
     res.status(201).json({
       success: true,
       message: 'Fee structure saved successfully!',
@@ -217,12 +219,19 @@ const update = async (req, res) => {
     payload.ClassCode = schoolClass?.ClassCode || req.body.ClassCode || existing.ClassCode || ''
     if (schoolClass?._id) payload.ClassId = schoolClass._id
 
+    const { refreshClassOutstanding } = require('../utils/refreshStudentOutstanding')
+    await refreshClassOutstanding(req.user.InstutionCode, existing.Class, existing.Section)
     const updated = await feeStructureModel.findByIdAndUpdate(
       id,
       { $set: payload },
       { new: true }
     )
 
+    await refreshClassOutstanding(
+      req.user.InstutionCode,
+      updated.Class || existing.Class,
+      updated.Section || ''
+    )
     res.status(200).json({
       success: true,
       message: 'Fee structure updated successfully!',

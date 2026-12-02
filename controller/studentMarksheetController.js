@@ -4,6 +4,9 @@ const mongoErrorMessages = require('./mongoErrors.json');
 const { resolveAcademicYearScope } = require('../utils/academicYearScope')
 const StudentEnrollment = require('../models/studentEnrollmentModel')
 const { resolveOwnStudentRegistration } = require('../utils/studentPortalAccess')
+const { notifyExamResults } = require('../utils/whatsappNotices')
+const { whatsappFeatureEnabled } = require('../utils/schoolFeatures')
+const { wantsWhatsApp } = require('../utils/whatsapp')
 
 //Show all fee Detiails
 
@@ -548,6 +551,11 @@ const publishMarks = async (req, res, next) => {
 
         // If marksheetId is provided (old method), publish single marksheet
         if (req.body.marksheetId) {
+            const sheet = await studentMarksheetModel.findOne({
+                _id: req.body.marksheetId,
+                Instution_Id: instutionCode,
+                Publish: false,
+            }).select('Student_Id Student_Name Class Exam_type').lean()
             const updateResult = await studentMarksheetModel.updateOne(
                 {
                     _id: req.body.marksheetId,
@@ -555,6 +563,9 @@ const publishMarks = async (req, res, next) => {
                 },
                 { $set: { Publish: true } }
             );
+            if (wantsWhatsApp(req.body) && sheet && updateResult.modifiedCount && await whatsappFeatureEnabled(req.user, 'whatsappExamResult')) {
+                notifyExamResults({ instutionCode, sheets: [sheet] }).catch(() => {})
+            }
             return res.status(200).json({
                 message: 'Marksheet published successfully',
                 success: true,
@@ -572,10 +583,16 @@ const publishMarks = async (req, res, next) => {
             });
         }
 
+        const sheets = await studentMarksheetModel.find(searchCondition)
+            .select('Student_Id Student_Name Class Exam_type')
+            .lean()
         const updateResult = await studentMarksheetModel.updateMany(
             searchCondition,
             { $set: { Publish: true } }
         );
+        if (wantsWhatsApp(req.body) && updateResult.modifiedCount && await whatsappFeatureEnabled(req.user, 'whatsappExamResult')) {
+            notifyExamResults({ instutionCode, sheets }).catch(() => {})
+        }
 
         let messageText = `Marks published successfully for ${req.body.Class}`;
         if (req.body.ExamType) {

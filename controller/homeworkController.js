@@ -5,6 +5,7 @@ const { cache } = require('../utils/cache');
 const AWS = require('aws-sdk');
 const mongoose = require('mongoose');
 const { resolveOwnStudentRegistration } = require('../utils/studentPortalAccess');
+const { requireTeacherBatchAccess } = require('../utils/teacherBatchScope');
 
 const ACCESS_KEY = process.env.ACCESS_KEY;
 const SECRET_ACCESS_KEY = process.env.SECRET_ACCESS_KEY;
@@ -165,6 +166,12 @@ const createHomework = async (req, res) => {
     const attachments = parseAttachments(req.body.Attachments);
     const teacherIdRaw = req.body.Teacher_Id || req.body.teacherId;
     const teacherId = mongoose.Types.ObjectId.isValid(teacherIdRaw) ? teacherIdRaw : undefined;
+    const denied = await requireTeacherBatchAccess(req.user, {
+      className: req.body.Class || req.body.class,
+      subject: req.body.Subject || req.body.subject,
+      allowAnyAssignedSection: true,
+    })
+    if (denied) return errorResponse(res, denied, 403)
     const homework = await Homework.create({
       Title: req.body.Title || req.body.title,
       Description: req.body.Description || req.body.description,
@@ -421,6 +428,17 @@ const gradeHomework = async (req, res) => {
     if (!submission) {
       return errorResponse(res, 'Submission not found', 404);
     }
+
+    const homework = await Homework.findOne({
+      _id: submission.Homework_Id,
+      InstutionCode: req.user.InstutionCode,
+    }).lean()
+    const denied = await requireTeacherBatchAccess(req.user, {
+      className: homework?.Class,
+      subject: homework?.Subject,
+      allowAnyAssignedSection: true,
+    })
+    if (denied) return errorResponse(res, denied, 403)
 
     submission.Marks_Obtained = marksObtained;
     submission.Feedback = feedback;

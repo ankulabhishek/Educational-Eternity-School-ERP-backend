@@ -14,7 +14,7 @@ const studentFeeDetailsModel = require('../models/studentFeeDetailsModel')
 const bankInfoModel = require('../models/instutionBankInfo')
 const { HostelFeePayment } = require('../models/hostelModel')
 const { logger } = require('../utils/logger')
-const { FEATURE_KEYS, normalizeFeatures } = require('../utils/schoolFeatures')
+const { FEATURE_KEYS, normalizeFeatures, institutionCodeFilter } = require('../utils/schoolFeatures')
 
 const safeUser = (user) => {
   if (!user) return null
@@ -26,7 +26,7 @@ const safeUser = (user) => {
 const findInstitution = async (code) => {
   const institutionCode = String(code || '').trim()
   if (!institutionCode) return null
-  return Institution.findOne({ Instution_Id: institutionCode })
+  return Institution.findOne(institutionCodeFilter(institutionCode))
 }
 
 const loadAllModels = () => {
@@ -366,7 +366,7 @@ const getMyFeatures = async (req, res) => {
   try {
     const code = String(req.user?.InstutionCode || '').trim()
     if (!code) return res.status(200).json({ success: true, data: normalizeFeatures(null) })
-    const institution = await Institution.findOne({ Instution_Id: code }).select('Features').lean()
+    const institution = await Institution.findOne(institutionCodeFilter(code)).select('Features').lean()
     return res.status(200).json({ success: true, data: normalizeFeatures(institution?.Features) })
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Could not load school features' })

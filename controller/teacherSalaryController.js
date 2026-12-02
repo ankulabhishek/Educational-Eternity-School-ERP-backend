@@ -2,6 +2,8 @@ const mongoose = require('mongoose')
 const teacherModel = require('../models/teacherModel')
 const { TeacherSalary, TeacherSalaryPayment } = require('../models/teacherSalaryModel')
 const { loadSchoolProfile } = require('../utils/schoolProfile')
+const { notifySalaryPayment } = require('../utils/whatsappNotices')
+const { whatsappFeatureEnabled } = require('../utils/schoolFeatures')
 
 const currentMonthKey = () =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit' }).format(new Date()).slice(0, 7)
@@ -404,7 +406,16 @@ const pay = async (req, res) => {
       Ifsc: structure.Ifsc,
       UpiId: structure.UpiId,
     })
-    return res.status(200).json({ success: true, message: 'Salary payment recorded', data: payment })
+    const whatsapp = await whatsappFeatureEnabled(req.user, 'whatsappSalary')
+      ? await notifySalaryPayment({
+        instutionCode: req.user.InstutionCode,
+        memberId,
+        teacherName: structure.TeacherName,
+        amount: paidAmount,
+        month,
+      })
+      : null
+    return res.status(200).json({ success: true, message: 'Salary payment recorded', data: payment, whatsapp })
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Could not record the salary payment' })
   }
