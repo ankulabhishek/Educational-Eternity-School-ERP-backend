@@ -1,0 +1,20 @@
+const express = require('express')
+const router = express.Router()
+const authenticate = require('../middleware/authenticate')
+const whatsapp = require('../controller/whatsappController')
+
+router.get('/setup', authenticate, whatsapp.setup)
+router.get('/log', authenticate, whatsapp.log)
+router.post('/notice', authenticate, whatsapp.notice)
+router.post('/fee-demand', authenticate, whatsapp.feeDemand)
+router.post('/fee-receipt', authenticate, whatsapp.feeReceipt)
+router.post('/exam', authenticate, whatsapp.examNotice)
+router.post('/exam-result', authenticate, whatsapp.examResult)
+router.post('/exam-results', authenticate, whatsapp.examResults)
+router.post('/salary', authenticate, whatsapp.salaryCredit)
+router.post('/leave', authenticate, whatsapp.leaveMessage)
+router.post('/leaves', authenticate, whatsapp.leaveMessages)
+router.post('/student-attendance', authenticate, whatsapp.studentAttendance)
+router.post('/teacher-attendance', authenticate, whatsapp.teacherAttendance)
+
+module.exports = router

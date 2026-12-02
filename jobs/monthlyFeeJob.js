@@ -6,6 +6,7 @@ const FeePayment = require('../models/feePaymentModel');
 const { AcademicYear } = require('../models/academicYearModel');
 const { logger } = require('../utils/logger');
 const { cache } = require('../utils/cache');
+const { refreshStudentOutstanding } = require('../utils/refreshStudentOutstanding');
 const {
   getMarkedMonthlyHeads,
   computeDueContext,
@@ -14,6 +15,10 @@ const {
   computeStudentTotalPayable,
   structureForStudent,
   stampStudentsWithRouteFees,
+  roundMoney,
+  scaleMonthlyHeads,
+  creditTowardMonthFee,
+  applyAdvanceCreditToMonth,
 } = require('../utils/feeHeads');
 const { serializeOtherFeeBreakdown } = require('../utils/otherFeeSubtypes');
 
@@ -106,9 +111,10 @@ const generateMonthlyFeesForInstitution = async (instCode) => {
       }
       feeStructure = structureForStudent(feeStructure, s);
 
-      const monthlyHeads = getMarkedMonthlyHeads(feeStructure);
-      const monthlyAmount = monthlyHeads.reduce((sum, h) => sum + h.amount, 0);
-      if (monthlyAmount <= 0) {
+      const fullMonthlyHeads = getMarkedMonthlyHeads(feeStructure);
+      const monthlyAmount = fullMonthlyHeads.reduce((sum, h) => sum + h.amount, 0);
+      const concessionAmount = Number(feeStructure.ConcessionMeta?.concessionAmount || 0);
+      if (monthlyAmount <= 0 && concessionAmount <= 0) {
         result.skippedCount += 1;
         continue;
       }
@@ -124,20 +130,30 @@ const generateMonthlyFeesForInstitution = async (instCode) => {
         continue;
       }
 
+      const advanceCredit = roundMoney(Number(s.AdvanceFeeCredit || 0) || 0);
+      const alreadyPaid = creditTowardMonthFee(studentPayments, feeStructure, currentMonth);
+      const { creditApplied, netMonthly, surplus, nextCredit } = applyAdvanceCreditToMonth(
+        monthlyAmount,
+        alreadyPaid,
+        advanceCredit
+      );
+      const monthlyHeads = scaleMonthlyHeads(fullMonthlyHeads, netMonthly).filter((h) => h.frequency === 'monthly');
+
       const dueContext = computeDueContext({
         structure: feeStructure,
         payments: studentPayments,
         month: currentMonth,
         academicYear: academicYearName,
+        advanceCredit,
       });
-      if (dueContext.monthlyDue <= 0) {
+      if (dueContext.monthlyDue <= 0 && concessionAmount <= 0 && creditApplied <= 0 && surplus <= 0) {
         result.skippedCount += 1;
         continue;
       }
 
-      const monthlyHeadKeys = monthlyHeads.map((h) => h.key);
+      const monthlyHeadKeys = monthlyHeads.filter((h) => h.amount > 0).map((h) => h.key);
       const otherBreakdown = monthlyHeads
-        .filter((h) => h.isOtherSubtype)
+        .filter((h) => h.isOtherSubtype && h.amount > 0)
         .map((h) => ({
           key: h.key,
           name: h.label,
@@ -154,13 +170,15 @@ const generateMonthlyFeesForInstitution = async (instCode) => {
       const previousMonthlyPending = getPreviousMonthlyPending(studentPayments, {
         structure: feeStructure,
         month: currentMonth,
-        currentMonthDue: monthlyAmount,
+        currentMonthDue: netMonthly,
         fallback: s.OutstandingAmount,
+        advanceCredit,
       });
       const payable = computeStudentTotalPayable(feeStructure, studentPayments, {
         month: currentMonth,
         academicYear: academicYearName,
         storedOutstanding: s.OutstandingAmount,
+        advanceCredit,
       });
       // Before this month's SYSTEM row exists, payable = previous pending + current month fee.
       const outstanding = payable.outstanding;
@@ -184,7 +202,9 @@ const generateMonthlyFeesForInstitution = async (instCode) => {
         PaidAmount: '0',
         PendingAmount: String(previousMonthlyPending),
         ScholarshipAmount: '0',
-        ConcessionAmount: '0',
+        ConcessionAmount: String(concessionAmount),
+        AdvanceCreditApplied: String(creditApplied),
+        AdvanceSurplusCreated: String(surplus),
         Month: currentMonth,
         AcademicYear: academicYearName,
         FeeType: 'Monthly',
@@ -195,12 +215,13 @@ const generateMonthlyFeesForInstitution = async (instCode) => {
         Status: 'Pending',
       });
 
-      if (!s.OutstandingAmountManual) {
-        await Student.updateOne(
-          { _id: s._id },
-          { OutstandingAmount: String(outstanding) }
-        );
-      }
+      s.AdvanceFeeCredit = String(nextCredit)
+      s.OutstandingAmount = String(outstanding)
+      await Student.updateOne(
+        { _id: s._id },
+        { AdvanceFeeCredit: s.AdvanceFeeCredit }
+      )
+      await refreshStudentOutstanding(instCode, s)
       cache.delete(`student:${s._id}`);
       const reg = String(s.Registration_Number || '').trim();
       if (reg) {

@@ -43,6 +43,14 @@ class Cache {
     return this.cache.delete(key);
   }
 
+  deleteByPrefix(prefix) {
+    const start = String(prefix || '')
+    if (!start) return
+    for (const key of this.cache.keys()) {
+      if (String(key).startsWith(start)) this.cache.delete(key)
+    }
+  }
+
   /**
    * Clear all cache
    */

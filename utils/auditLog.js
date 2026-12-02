@@ -40,6 +40,8 @@ const inferFeature = (path, fallbackFeature) => {
   if (cleanPath.includes('/teacher')) return 'Teacher Details'
   if (cleanPath.includes('/homework') || cleanPath.includes('/assignment')) return 'Assignment Details'
   if (cleanPath.includes('/attend')) return 'Attendance Details'
+  if (cleanPath.includes('/whatsapp')) return 'WhatsApp'
+  if (cleanPath.includes('/fee-concession')) return 'Fee concession'
   if (cleanPath.includes('/feepayment') || cleanPath.includes('/feestructure')) return 'Fee Details'
   if (cleanPath.includes('/marksheet')) return 'Marksheet Details'
   if (cleanPath.includes('/exammarks')) return 'Marks Details'

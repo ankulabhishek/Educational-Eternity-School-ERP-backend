@@ -132,11 +132,13 @@ const structureForStudent = (structure, student) => {
   if (!structure) return structure
   const plain = typeof structure.toObject === 'function' ? structure.toObject() : { ...structure }
   const assigned = studentUsesTransport(student) ? toAmount(student?.TransportMonthlyFee) : 0
-  return {
+  const withTransport = {
     ...plain,
     TransportFee: String(assigned),
     TransportFeeFrequency: 'monthly',
   }
+  const { applyFeeConcession } = require('./feeConcession')
+  return applyFeeConcession(withTransport, student?.FeeConcession)
 }
 
 /** Copy each active route assignment fee onto the student before fee totals are calculated. */
@@ -174,6 +176,21 @@ const stampStudentsWithRouteFees = async (instutionCode, students) => {
     if (switchedOff && toAmount(student.TransportMonthlyFee) > 0) return
     student.UsesTransport = true
     student.TransportMonthlyFee = String(fee)
+  })
+  const FeeConcession = require('../models/feeConcessionModel')
+  const concessions = await FeeConcession.find({
+    InstutionCode: school,
+    Registration_Number: { $in: regs },
+    Active: { $ne: false },
+  }).lean()
+  const concessionByReg = new Map()
+  concessions.forEach((row) => {
+    const reg = String(row.Registration_Number || '').trim()
+    if (reg) concessionByReg.set(reg, row)
+  })
+  list.forEach((student) => {
+    const reg = String(student.Registration_Number || '').trim()
+    student.FeeConcession = concessionByReg.get(reg) || null
   })
   return list
 }
@@ -383,22 +400,152 @@ const feeTypeLabelFromHeads = (selectedKeys, structure = null) => {
   return labels.length ? labels.join(', ') : 'Fee payment'
 }
 
-const computeDueContext = ({ structure, payments = [], month = '', academicYear = '' }) => {
-  const heads = buildHeadsFromStructure(structure)
+const systemBillHasAmounts = (systemRow) =>
+  Boolean(systemRow) &&
+  PAST_MONTH_BILL_FIELDS.some((key) => {
+    const value = systemRow[key]
+    return value !== undefined && value !== null && String(value).trim() !== ''
+  })
+
+const scaleMonthlyHeads = (heads, targetTotal) => {
+  const monthly = heads.filter((head) => head.frequency === 'monthly')
+  const gross = monthly.reduce((sum, head) => sum + toAmount(head.amount), 0)
+  const target = roundMoney(Math.max(0, toAmount(targetTotal)))
+  if (gross <= 0 || Math.abs(target - gross) <= 0.009) return heads
+  let left = target
+  const lastKey = monthly[monthly.length - 1]?.key
+  return heads.map((head) => {
+    if (head.frequency !== 'monthly') return head
+    const share = head.key === lastKey ? left : roundMoney((target * toAmount(head.amount)) / gross)
+    const amount = roundMoney(Math.max(0, Math.min(share, left)))
+    left = roundMoney(Math.max(0, left - amount))
+    return { ...head, amount }
+  })
+}
+
+/**
+ * How much of an advance balance to fold into one generated month.
+ * Cash already collected is left on the receipt. Credit covers only what is still unpaid.
+ * Cash above the reduced bill is kept as credit for a later month.
+ */
+const applyAdvanceCreditToMonth = (monthlyAmount, alreadyPaid, advanceCredit) => {
+  const gross = roundMoney(Math.max(0, toAmount(monthlyAmount)))
+  const paid = roundMoney(Math.max(0, toAmount(alreadyPaid)))
+  const credit = roundMoney(Math.max(0, toAmount(advanceCredit)))
+  const unpaid = roundMoney(Math.max(0, gross - paid))
+  const creditApplied = roundMoney(Math.min(credit, unpaid))
+  const netMonthly = roundMoney(Math.max(0, gross - creditApplied))
+  const surplus = roundMoney(Math.max(0, paid - netMonthly))
+  const nextCredit = roundMoney(Math.max(0, credit - creditApplied + surplus))
+  return { creditApplied, netMonthly, surplus, nextCredit }
+}
+
+/** Cash on one receipt that did not reduce the monthly ledger. That remainder is advance credit. */
+const monthlyLedgerSurplus = (beforeOutstanding, afterOutstanding, payment, structure) => {
+  const { credit } = paymentCreditsMonthlyLedger(payment, structure)
+  const drop = roundMoney(toAmount(beforeOutstanding) - toAmount(afterOutstanding))
+  return roundMoney(Math.max(0, credit - Math.max(0, drop)))
+}
+
+/** Money already collected toward one month's fee. Arrears-only receipts are not included. */
+const creditTowardMonthFee = (payments, structure, month) => {
+  const monthKey = String(month || '').trim()
+  if (!monthKey) return 0
+  return (Array.isArray(payments) ? payments : [])
+    .filter(
+      (payment) =>
+        paymentCountsAsPaid(payment) &&
+        !payment?.IsAdvancePayment &&
+        String(payment.Month || '').trim() === monthKey
+    )
+    .reduce((sum, payment) => {
+      const { credit, monthlySelected } = paymentCreditsMonthlyLedger(payment, structure)
+      if (monthlySelected <= 0) return sum
+      return sum + Math.min(credit, monthlySelected)
+    }, 0)
+}
+
+const computeDueContext = ({ structure, payments = [], month = '', academicYear = '', advanceCredit = 0 }) => {
+  let heads = buildHeadsFromStructure(structure)
   const paidPayments = payments.filter(paymentCountsAsPaid)
   const advanceCoveredMonths = getAdvanceCoveredMonths(paidPayments)
-  const monthAdvanceCovered = month && advanceCoveredMonths.has(String(month).trim())
+  const monthKey = String(month || '').trim()
+  const monthAdvanceCovered = Boolean(monthKey && advanceCoveredMonths.has(monthKey))
+  const systemRow = monthKey
+    ? (Array.isArray(payments) ? payments : []).find((payment) => isSystemMonthlyGeneration(payment, monthKey))
+    : null
+  let useSystemBill = systemBillHasAmounts(systemRow) && !monthAdvanceCovered
+  // A bill generated before the concession was saved still has the full month.
+  // Use the live (concessioned) structure until that bill is rewritten.
+  if (
+    useSystemBill &&
+    toAmount(structure?.ConcessionMeta?.concessionAmount) > 0 &&
+    toAmount(systemRow?.AdvanceCreditApplied) <= 0.009
+  ) {
+    const billed = billedPastMonthAmount(systemRow, 0)
+    const liveNet = sumHeadsByFrequency(structure, 'monthly')
+    const liveGross = toAmount(structure.ConcessionMeta.grossMonthly)
+    if (liveGross > 0 && Math.abs(billed - liveGross) <= 1 && Math.abs(billed - liveNet) > 1) {
+      useSystemBill = false
+    }
+  }
+  if (useSystemBill) {
+    const breakdown = parseOtherFeeBreakdown(systemRow)
+    heads = heads.map((head) => {
+      if (head.frequency !== 'monthly') return head
+      if (head.isOtherSubtype || isOtherFeeSubtypeKey(head.key)) {
+        if (!breakdown.length) return head
+        const match = breakdown.find((item) => item.key === head.key)
+        return { ...head, amount: match ? toAmount(match.amount) : 0 }
+      }
+      return { ...head, amount: toAmount(systemRow[head.key]) }
+    })
+    if (!breakdown.length) {
+      const otherTarget = toAmount(systemRow.OtherFee)
+      const otherKeys = new Set(
+        heads
+          .filter((head) => head.frequency === 'monthly' && (head.isOtherSubtype || isOtherFeeSubtypeKey(head.key)))
+          .map((head) => head.key)
+      )
+      if (otherKeys.size) {
+        const scaledOther = scaleMonthlyHeads(
+          heads.filter((head) => otherKeys.has(head.key)),
+          otherTarget
+        )
+        const otherAmount = new Map(scaledOther.map((head) => [head.key, head.amount]))
+        heads = heads.map((head) => (
+          otherAmount.has(head.key) ? { ...head, amount: otherAmount.get(head.key) } : head
+        ))
+      }
+    }
+    if (toAmount(systemRow.AdvanceCreditApplied) <= 0.009) {
+      const liveTransport = toAmount(structure?.TransportFee)
+      heads = heads.map((head) => (
+        head.key === 'TransportFee' && head.frequency === 'monthly'
+          ? { ...head, amount: liveTransport }
+          : head
+      ))
+    }
+  }
+
+  const monthlyGross = heads
+    .filter((head) => head.frequency === 'monthly')
+    .reduce((sum, head) => sum + toAmount(head.amount), 0)
+  let monthlyRemaining = monthlyGross
+  if (monthAdvanceCovered) {
+    monthlyRemaining = 0
+  } else if (monthKey) {
+    monthlyRemaining = Math.max(0, monthlyGross - creditTowardMonthFee(payments, structure, monthKey))
+    if (!useSystemBill) {
+      monthlyRemaining = Math.max(0, monthlyRemaining - Math.min(toAmount(advanceCredit), monthlyRemaining))
+    }
+  }
+  heads = scaleMonthlyHeads(heads, monthlyRemaining)
 
   const enrichedHeads = heads.map((head) => {
     let isPaidForPeriod = false
     if (head.frequency === 'monthly') {
-      if (monthAdvanceCovered) {
-        isPaidForPeriod = true
-      } else {
-        isPaidForPeriod = paidPayments.some(
-          (p) => headPaidOnPayment(p, head.key) && (!month || String(p.Month || '') === month)
-        )
-      }
+      isPaidForPeriod = monthAdvanceCovered || toAmount(head.amount) <= 0.009
     } else {
       isPaidForPeriod = paidPayments.some(
         (p) =>
@@ -622,14 +769,38 @@ const monthlyOutstandingAfterPayment = ({
  * Each generated month is owed once. Later "Pending Fee" collections reduce leftover arrears.
  * Yearly heads never enter this number.
  */
+const PAST_MONTH_BILL_FIELDS = [
+  'TutionFee',
+  'LibraryFee',
+  'ActivityFee',
+  'ExamFee',
+  'UniformFee',
+  'ProspectusFee',
+  'AdmissionFee',
+  'TransportFee',
+  'OtherFee',
+]
+
+const roundMoney = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100
+
+/** Amount owed for a past generated month, including every fee stored on that bill. */
+const billedPastMonthAmount = (systemRow, fallback) => {
+  if (!systemRow) return fallback
+  const hasAmounts = PAST_MONTH_BILL_FIELDS.some((key) => {
+    const value = systemRow[key]
+    return value !== undefined && value !== null && String(value).trim() !== ''
+  })
+  if (!hasAmounts) return fallback
+  return PAST_MONTH_BILL_FIELDS.reduce((sum, key) => sum + toAmount(systemRow[key]), 0)
+}
+
 const computeMonthlyArrears = (structure, payments = [], currentMonth = '') => {
   if (!structure) return 0
-  // Past months keep the class monthly fee. The route fee is added once, on the current month.
-  const monthlyAmount = Math.max(
+  // Past months keep the fee that was generated for that month. The route fee is added once, on the current month.
+  const fallbackMonthly = Math.max(
     0,
     sumHeadsByFrequency(structure, 'monthly') - toAmount(structure.TransportFee)
   )
-  if (monthlyAmount <= 0) return 0
 
   const relevant = Array.isArray(payments) ? payments : []
   const current = String(currentMonth || currentMonthKey()).trim()
@@ -637,6 +808,9 @@ const computeMonthlyArrears = (structure, payments = [], currentMonth = '') => {
 
   getPastBilledMonths(relevant, current).forEach((monthKey) => {
     if (isMonthAdvanceCovered(relevant, monthKey)) return
+    const systemRow = relevant.find((p) => isSystemMonthlyGeneration(p, monthKey))
+    const monthlyAmount = billedPastMonthAmount(systemRow, fallbackMonthly)
+    if (monthlyAmount <= 0) return
     const monthPays = relevant.filter(
       (p) =>
         paymentCountsAsPaid(p) &&
@@ -681,7 +855,7 @@ const recomputeMonthlyArrears = (
 const computeTotalMonthlyOutstanding = (
   structure,
   payments = [],
-  { excludePaymentId = null, month = '', academicYear = '' } = {}
+  { excludePaymentId = null, month = '', academicYear = '', advanceCredit = 0 } = {}
 ) => {
   const relevant = (Array.isArray(payments) ? payments : []).filter(
     (p) => !excludePaymentId || String(p._id || '') !== String(excludePaymentId)
@@ -693,6 +867,7 @@ const computeTotalMonthlyOutstanding = (
     payments: relevant,
     month: current,
     academicYear,
+    advanceCredit,
   })
   return {
     arrears,
@@ -747,6 +922,7 @@ const computeStudentTotalPayable = (
     academicYear = '',
     storedOutstanding = 0,
     settlePayment = null,
+    advanceCredit = 0,
   } = {}
 ) => {
   if (!structure) {
@@ -766,6 +942,7 @@ const computeStudentTotalPayable = (
   const ledgerForOpening = computeTotalMonthlyOutstanding(structure, openingSource, {
     month,
     academicYear,
+    advanceCredit,
   })
   let manualOpening = deriveManualOpening(structure, storedOutstanding, ledgerForOpening)
 
@@ -782,6 +959,7 @@ const computeStudentTotalPayable = (
   const ledger = computeTotalMonthlyOutstanding(structure, relevant, {
     month,
     academicYear,
+    advanceCredit,
   })
   const arrears = ledger.arrears + manualOpening
   return {
@@ -789,6 +967,64 @@ const computeStudentTotalPayable = (
     currentMonthDue: ledger.currentMonthDue,
     outstanding: arrears + ledger.currentMonthDue,
     manualOpening,
+  }
+}
+
+/**
+ * Total due saved on the student.
+ * OpeningBalance is previous pending that is not on a generated bill.
+ * Once that opening is known, a change in this month's fee changes the total by the same amount.
+ */
+const studentOutstandingFigures = (student, structure, payments = [], options = {}) => {
+  const base = {
+    month: options.month,
+    academicYear: options.academicYear,
+    advanceCredit: options.advanceCredit != null ? options.advanceCredit : student?.AdvanceFeeCredit,
+    excludePaymentId: options.excludePaymentId,
+  }
+  const pure = structure
+    ? computeStudentTotalPayable(structure, payments, { ...base, storedOutstanding: 0 })
+    : { outstanding: 0, currentMonthDue: 0, arrears: 0, manualOpening: 0 }
+  const saved = student?.OpeningBalance
+  const hasSaved = saved !== undefined && saved !== null && String(saved).trim() !== ''
+  let opening = hasSaved ? toAmount(saved) : null
+
+  if (opening != null && options.settlePayment && structure) {
+    const { includesPending, monthlySelected, credit } = paymentCreditsMonthlyLedger(options.settlePayment, structure)
+    if (includesPending) opening = roundMoney(Math.max(0, opening - Math.max(0, credit - monthlySelected)))
+  }
+
+  if (opening == null) {
+    if (options.ignoreStoredOpening || !structure) {
+      opening = options.ignoreStoredOpening ? 0 : toAmount(student?.OutstandingAmount)
+      if (!structure) {
+        return {
+          outstanding: opening,
+          opening,
+          currentMonthDue: 0,
+          arrears: opening,
+        }
+      }
+    } else {
+      const inferred = computeStudentTotalPayable(structure, payments, {
+        ...base,
+        storedOutstanding: student?.OutstandingAmount,
+        settlePayment: options.settlePayment,
+      })
+      return {
+        outstanding: roundMoney(inferred.outstanding),
+        opening: roundMoney(inferred.manualOpening),
+        currentMonthDue: inferred.currentMonthDue,
+        arrears: inferred.arrears,
+      }
+    }
+  }
+
+  return {
+    outstanding: roundMoney(pure.outstanding + opening),
+    opening: roundMoney(opening),
+    currentMonthDue: pure.currentMonthDue,
+    arrears: roundMoney(pure.arrears + opening),
   }
 }
 
@@ -869,6 +1105,7 @@ const getPreviousMonthlyPending = (
     fallback = 0,
     currentMonthDue = 0,
     month = '',
+    advanceCredit = 0,
   } = {}
 ) => {
   if (structure) {
@@ -876,6 +1113,7 @@ const getPreviousMonthlyPending = (
       excludePaymentId,
       month: month || currentMonthKey(),
       storedOutstanding: fallback,
+      advanceCredit,
     })
     return Math.max(0, payable.outstanding - payable.currentMonthDue)
   }
@@ -923,6 +1161,7 @@ const computeInstitutionMonthlyPending = ({
       payments,
       month,
       academicYear,
+      advanceCredit: student.AdvanceFeeCredit,
     })
     if (monthlyDue > 0) studentsWithCurrentMonthPending += 1
     currentMonthPending += monthlyDue
@@ -953,6 +1192,7 @@ const sumStudentsPayable = ({
       month,
       academicYear,
       storedOutstanding: student.OutstandingAmount,
+      advanceCredit: student.AdvanceFeeCredit,
     })
     if (outstanding > 0) studentsWithDue += 1
     totalPayable += outstanding
@@ -1191,6 +1431,11 @@ module.exports = {
   sumSelectedHeadsFromHeads,
   feeTypeLabelFromHeads,
   computeDueContext,
+  roundMoney,
+  scaleMonthlyHeads,
+  creditTowardMonthFee,
+  applyAdvanceCreditToMonth,
+  monthlyLedgerSurplus,
   getAlreadyPaidSelectedHeads,
   alreadyPaidHeadLabels,
   paymentCountsAsPaid,
@@ -1199,11 +1444,13 @@ module.exports = {
   computeMonthlyArrears,
   computeTotalMonthlyOutstanding,
   computeStudentTotalPayable,
+  studentOutstandingFigures,
   applyPaymentToStudentOutstanding,
   sanitizeMonthlyFallback,
   getPreviousMonthlyPending,
   monthlyOutstandingAfterPayment,
   getPastBilledMonths,
+  hasSuccessfulMonthlyPaymentForMonth,
   getPreviousBalanceCarriedForward,
   computePaymentSettlement,
   currentMonthKey,
@@ -1212,6 +1459,7 @@ module.exports = {
   getAdvanceCoveredMonths,
   isMonthAdvanceCovered,
   isSystemMonthlyGeneration,
+  billedPastMonthAmount,
   listPrepayableMonths,
   buildAdvanceQuote,
   buildAdvanceFeeTypeLabel,
